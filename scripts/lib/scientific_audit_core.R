@@ -1,3 +1,64 @@
+## ---------------------------------------------------------------------------
+## Shared inference-guard helpers.
+## scripts/single_cell_audit.R sources this file too, so both auditors apply
+## the same vocabularies and the same pairing/test semantics. Matching is
+## exact-token or word-boundary based — never broad substring matching — so
+## e.g. "unpaired t-test" must not satisfy a "paired t" pattern.
+## ---------------------------------------------------------------------------
+
+## Pseudoreplication-prone statistical units (exact token, English + Chinese).
+audit_pseudo_units <- c(
+  "cell", "cells", "roi", "rois", "field", "fields", "view", "views",
+  "image", "images", "section", "sections", "pixel", "pixels",
+  "nucleus", "nuclei",
+  "视野", "细胞", "切片", "像素", "核", "细胞核", "感兴趣区"
+)
+
+## Declared pairing vocabulary shared by both auditors.
+audit_valid_pairing <- c("paired", "unpaired", "not_applicable")
+
+audit_normalize_token <- function(x) {
+  tolower(trimws(as.character(x)))
+}
+
+audit_is_pseudo_unit <- function(unit) {
+  audit_normalize_token(unit) %in% audit_pseudo_units
+}
+
+## TRUE where n is not a positive finite integer (blank, NA, <= 0, Inf, fractional).
+audit_n_invalid <- function(n_raw) {
+  n_num <- suppressWarnings(as.numeric(trimws(as.character(n_raw))))
+  is.na(n_num) | !is.finite(n_num) | n_num <= 0 | n_num != floor(n_num)
+}
+
+## Boundary-aware test-family markers.
+audit_test_has_unpaired_marker <- function(test) {
+  test <- audit_normalize_token(test)
+  grepl("(^|[^[:alpha:]])unpaired([^[:alpha:]]|$)", test) ||
+    grepl("(^|[^[:alpha:]])independent([^[:alpha:]]|$)", test) ||
+    grepl("rank[ -]?sum|mann[ -]?whitney|welch", test)
+}
+
+audit_test_has_paired_marker <- function(test) {
+  test <- audit_normalize_token(test)
+  grepl("(^|[^[:alpha:]])paired[ -]?t([ -]?test)?([^[:alpha:]]|$)", test) ||
+    grepl("(^|[^[:alpha:]])paired[ -]?test([^[:alpha:]]|$)", test) ||
+    grepl("signed[ -]?rank", test)
+}
+
+## "" when the declared pairing and test are consistent or undetermined;
+## otherwise a contradiction label for the caller to report.
+audit_pairing_test_contradiction <- function(pairing, test) {
+  pair <- audit_normalize_token(pairing)
+  if (pair == "paired" && audit_test_has_unpaired_marker(test)) {
+    return("paired_design_with_unpaired_test")
+  }
+  if (pair == "unpaired" && audit_test_has_paired_marker(test)) {
+    return("unpaired_design_with_paired_test")
+  }
+  ""
+}
+
 run_scientific_audit <- function(directory) {
   checks <- list()
   add <- function(...) checks[[length(checks) + 1]] <<- new_check(...)
@@ -39,10 +100,8 @@ run_scientific_audit <- function(directory) {
     add("panel_identity", "PASS", "Panel identifiers are present and unique")
   }
 
-  pseudo_exact <- c("cell", "cells", "roi", "rois", "field", "fields", "view", "views",
-                    "image", "images", "section", "sections", "视野", "细胞", "切片")
-  units <- tolower(trimws(manifest$statistical_unit))
-  bad <- unique(units[units %in% pseudo_exact])
+  units <- audit_normalize_token(manifest$statistical_unit)
+  bad <- unique(units[vapply(units, audit_is_pseudo_unit, logical(1))])
   if (length(bad)) {
     add("statistical_unit", "FAIL",
         paste("Pseudoreplication-prone inferential unit:", paste(bad, collapse = ", ")),
@@ -53,17 +112,15 @@ run_scientific_audit <- function(directory) {
     add("statistical_unit", "PASS", paste("Declared:", paste(unique(manifest$statistical_unit), collapse = ", ")))
   }
 
-  n_values <- suppressWarnings(as.numeric(manifest$n))
-  if (any(is.na(n_values) | n_values <= 0)) {
-    add("n", "FAIL", "Every panel must declare a positive independent-sample n",
-        "Do not use cell counts or placeholders as biological n.")
+  if (any(audit_n_invalid(manifest$n))) {
+    add("n", "FAIL", "Every panel must declare a positive finite integer independent-sample n",
+        "Do not use cell counts, fractions, or placeholders as biological n.")
   } else {
-    add("n", "PASS", "All panels declare a positive independent-sample n")
+    add("n", "PASS", "All panels declare a positive finite integer independent-sample n")
   }
 
-  pairing <- tolower(trimws(manifest$pairing))
-  valid_pairing <- c("paired", "unpaired", "not_applicable")
-  if (any(!pairing %in% valid_pairing)) {
+  pairing <- audit_normalize_token(manifest$pairing)
+  if (any(!pairing %in% audit_valid_pairing)) {
     add("pairing", "FAIL", "pairing must be paired, unpaired, or not_applicable")
   } else {
     add("pairing", "PASS", paste("Declared:", paste(unique(pairing), collapse = ", ")))
@@ -77,18 +134,14 @@ run_scientific_audit <- function(directory) {
   }
 
   ## Explicit design contradictions are audited; complex models remain human-review items.
+  ## Boundary-aware shared matcher: "unpaired t-test" is not a paired test.
   mismatch <- character()
   for (i in seq_len(nrow(manifest))) {
-    pair <- pairing[i]
-    test <- tolower(test_names[i])
-    explicit_unpaired <- grepl("(^|[^[:alpha:]])unpaired([^[:alpha:]]|$)", test) ||
-      grepl("(^|[^[:alpha:]])independent([^[:alpha:]]|$)", test)
-    explicit_paired_test <- grepl("(^|[^[:alpha:]])paired[ -]?t([ -]?test)?([^[:alpha:]]|$)", test) ||
-      grepl("(^|[^[:alpha:]])paired[ -]?test([^[:alpha:]]|$)", test)
-    if (pair == "paired" && (grepl("rank[ -]?sum|mann[ -]?whitney|welch", test) || explicit_unpaired)) {
+    contradiction <- audit_pairing_test_contradiction(pairing[i], test_names[i])
+    if (contradiction == "paired_design_with_unpaired_test") {
       mismatch <- c(mismatch, paste0(panels[i], ": paired + ", manifest$statistical_test[i]))
     }
-    if (pair == "unpaired" && (grepl("signed[ -]?rank", test) || explicit_paired_test)) {
+    if (contradiction == "unpaired_design_with_paired_test") {
       mismatch <- c(mismatch, paste0(panels[i], ": unpaired + ", manifest$statistical_test[i]))
     }
   }

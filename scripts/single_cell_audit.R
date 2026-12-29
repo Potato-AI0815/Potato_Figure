@@ -7,6 +7,9 @@
 script_dir <- dirname(normalizePath(sub("^--file=", "",
   commandArgs(FALSE)[grepl("^--file=", commandArgs(FALSE))][1])))
 source(file.path(script_dir, "lib", "qa_common.R"))
+## Shared inference-guard helpers (vocabularies + boundary-aware pairing/test
+## semantics) so this auditor and scientific_audit_core intercept identically.
+source(file.path(script_dir, "lib", "scientific_audit_core.R"))
 
 args <- commandArgs(trailingOnly = TRUE)
 directory <- if (length(args) && !startsWith(args[1], "--")) args[1] else "."
@@ -36,14 +39,33 @@ if (!file.exists(manifest_path)) {
     missing <- setdiff(req, names(manifest))
     if (length(missing)) {
       add("manifest_schema", "FAIL", paste("Missing columns:", paste(missing, collapse = ", ")))
+    } else if (!nrow(manifest)) {
+      add("manifest_schema", "FAIL", "Manifest has no panel rows",
+          "Declare at least one panel row before single-cell audit.", evidence = "file check")
     } else {
       add("manifest_schema", "PASS", "Manifest schema acceptable for single-cell audit")
 
+      ## Unified guard (shared with scientific_audit_core): n must be a positive finite integer.
+      if (any(audit_n_invalid(manifest$n))) {
+        add("n", "FAIL", "Every panel must declare a positive finite integer independent-sample n",
+            "Do not use cell counts, fractions, or placeholders as biological n.")
+      } else {
+        add("n", "PASS", "All panels declare a positive finite integer independent-sample n")
+      }
+
+      ## Unified guard (shared with scientific_audit_core): pairing must be declared.
+      pairing <- audit_normalize_token(manifest$pairing)
+      if (any(!pairing %in% audit_valid_pairing)) {
+        add("pairing", "FAIL", "pairing must be paired, unpaired, or not_applicable")
+      } else {
+        add("pairing", "PASS", paste("Declared:", paste(unique(pairing), collapse = ", ")))
+      }
+
       ## Rule B1: statistical_unit=cell + multiple samples + inferential claim -> FAIL
-      pseudo <- c("cell", "cells", "视野", "细胞")
-      units <- tolower(trimws(manifest$statistical_unit))
+      ## Pseudoreplication-prone units use the shared EN+ZH exact-token vocabulary.
+      units <- audit_normalize_token(manifest$statistical_unit)
       for (i in seq_len(nrow(manifest))) {
-        if (units[i] %in% pseudo) {
+        if (audit_is_pseudo_unit(units[i])) {
           add("single_cell_pseudoreplication", "FAIL",
               sprintf("statistical_unit=%s while biological samples/patients exist",
                       manifest$statistical_unit[i]),
@@ -55,10 +77,11 @@ if (!file.exists(manifest_path)) {
       }
 
       ## Rule B2/B3: pairing vs test contradiction -> FAIL
+      ## Boundary-aware shared matcher: "unpaired t-test" contains the substring
+      ## "paired t" but is NOT a paired test; true contradictions still FAIL.
       for (i in seq_len(nrow(manifest))) {
-        pair <- tolower(trimws(manifest$pairing[i]))
-        test <- tolower(manifest$statistical_test[i])
-        if (pair == "paired" && grepl("rank[ -]?sum|mann[ -]?whitney|welch|unpaired|independent", test)) {
+        contradiction <- audit_pairing_test_contradiction(manifest$pairing[i], manifest$statistical_test[i])
+        if (contradiction == "paired_design_with_unpaired_test") {
           add("pairing_test_contradiction", "FAIL",
               sprintf("paired design but test '%s' is unpaired", manifest$statistical_test[i]),
               "Use a paired test (e.g., Wilcoxon signed-rank, paired t-test)",
@@ -66,7 +89,7 @@ if (!file.exists(manifest_path)) {
               why = "Unpaired test on paired data loses the pairing information and can mis-estimate the effect",
               evidence = paste("manifest row", i))
         }
-        if (pair == "unpaired" && grepl("signed[ -]?rank|paired[ -]?t", test)) {
+        if (contradiction == "unpaired_design_with_paired_test") {
           add("pairing_test_contradiction", "FAIL",
               sprintf("unpaired design but test '%s' is paired", manifest$statistical_test[i]),
               "Use an unpaired test",
@@ -81,7 +104,7 @@ if (!file.exists(manifest_path)) {
       ## (claim-level rules need contract; do the manifest-level part here)
       test_names <- tolower(manifest$statistical_test)
       for (i in seq_len(nrow(manifest))) {
-        if (units[i] %in% pseudo && grepl("descriptive|violin|umap|featureplot|dotplot", test_names[i])) {
+        if (audit_is_pseudo_unit(units[i]) && grepl("descriptive|violin|umap|featureplot|dotplot", test_names[i])) {
           add("cell_level_as_inference", "WARNING",
               sprintf("panel %s: cell-level descriptive view; if this supports a patient/sample-level claim, add patient-level inference",
                       manifest$panel[i]),
@@ -96,7 +119,7 @@ if (!file.exists(manifest_path)) {
       ## Rule B6: cell-level DE using cells as replicates -> FAIL (same as B1 for DE panels)
       for (i in seq_len(nrow(manifest))) {
         if (grepl("differential|de |deg|volcano|pseudobulk", tolower(manifest$statistical_test[i]))) {
-          if (units[i] %in% pseudo) {
+          if (audit_is_pseudo_unit(units[i])) {
             add("cell_level_de_pseudoreplication", "FAIL",
                 sprintf("panel %s: differential expression declared with cell-level n",
                         manifest$panel[i]),
