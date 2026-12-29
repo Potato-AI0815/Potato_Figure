@@ -67,6 +67,10 @@ jobs:
         working-directory: potato-figure-audit
         run: python scripts/validate_skill_package.py .
 
+      - name: Run inference guard regression tests
+        working-directory: potato-figure-audit
+        run: Rscript tests/test_inference_guards.R
+
       - name: Run full release validation (11 suites)
         working-directory: potato-figure-audit
         shell: bash
